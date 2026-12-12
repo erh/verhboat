@@ -111,14 +111,14 @@
     top: 10px;
     right: 10px;
     padding: 8px 16px;
-    background: #333;
-    color: white;
-    border: none;
+    background: #000;
+    color: #444;
+    border: 1px solid #222;
     border-radius: 4px;
     cursor: pointer;
     z-index: 1000;
   }
   .fullscreen-btn:hover {
-    background: #555;
+    background: #111;
   }
 </style>

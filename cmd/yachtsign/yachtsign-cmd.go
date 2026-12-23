@@ -8,6 +8,7 @@
 //
 //	go run ./cmd/yachtsign -ip 192.168.1.60 -action on -color 00FF88
 //	go run ./cmd/yachtsign -ip 192.168.1.60 -action off
+//	go run ./cmd/yachtsign -action color -color FF0000 -debug   (find it by broadcast)
 //	go run ./cmd/yachtsign -ip 192.168.1.60 -action color -color FF0000
 //	go run ./cmd/yachtsign -action suntimes -lat 40.7128 -lng -74.0060
 package main
@@ -24,7 +25,7 @@ import (
 )
 
 func run() error {
-	ip := flag.String("ip", "", "STICK-DE3 IPv4 address")
+	ip := flag.String("ip", "", "STICK-DE3 IPv4 address; if empty, broadcast on the local network")
 	port := flag.Int("port", verhboat.StickDefaultPort, "STICK-DE3 UDP quick-trigger port")
 	action := flag.String("action", "", "action: on, off, pause, resume, reset, dimmer, dimmer-raw, speed, speed-raw, color, blackout, unblackout, or suntimes")
 	pageValue := flag.String("page", "A", "page letter or zero-based page number; A=0, B=1")
@@ -43,13 +44,9 @@ func run() error {
 		return errors.New("-action is required")
 	}
 
-	// suntimes doesn't touch the controller; handle it before requiring -ip.
+	// suntimes doesn't touch the controller; handle it first.
 	if act == "suntimes" {
 		return printSunTimes(*lat, *lng)
-	}
-
-	if strings.TrimSpace(*ip) == "" {
-		return errors.New("-ip is required")
 	}
 
 	page, err := verhboat.ParseStickPage(*pageValue)
@@ -57,7 +54,7 @@ func run() error {
 		return err
 	}
 
-	client, err := verhboat.NewStick3Client(*ip, *port, *timeout, *debug)
+	client, err := verhboat.NewStick3Client(strings.TrimSpace(*ip), *port, *timeout, *debug)
 	if err != nil {
 		return err
 	}

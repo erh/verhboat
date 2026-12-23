@@ -43,7 +43,9 @@ func init() {
 }
 
 type NicolaudieStick3Config struct {
-	IP   string `json:"ip"`
+	// IP is the controller's address. Optional; if empty, commands are
+	// broadcast on the local network, so an address change doesn't matter.
+	IP   string `json:"ip,omitempty"`
 	Port int    `json:"port,omitempty"`
 
 	// MovementSensor is the name of a movement sensor (GPS) used to get the
@@ -62,10 +64,6 @@ type NicolaudieStick3Config struct {
 }
 
 func (c *NicolaudieStick3Config) Validate(path string) ([]string, []string, error) {
-	if c.IP == "" {
-		return nil, nil, fmt.Errorf("need an ip")
-	}
-
 	if _, err := ParseStickPage(c.pageOrDefault()); err != nil {
 		return nil, nil, err
 	}
@@ -233,7 +231,7 @@ func (s *NicolaudieStick3) evaluateSchedule(ctx context.Context) error {
 	if want == s.on {
 		return nil
 	}
-	s.logger.Infof("nicolaudie-stick3 %s: schedule turning %s", s.conf.IP, onOff(want))
+	s.logger.Infof("nicolaudie-stick3: schedule turning %s", onOff(want))
 	return s.setOnLocked(want)
 }
 
@@ -242,7 +240,7 @@ func (s *NicolaudieStick3) scheduleLoop(ctx context.Context) {
 
 	// Evaluate once at startup so the sign matches the schedule immediately.
 	if err := s.evaluateSchedule(ctx); err != nil {
-		s.logger.Warnf("nicolaudie-stick3 %s: initial schedule check failed: %v", s.conf.IP, err)
+		s.logger.Warnf("nicolaudie-stick3: initial schedule check failed: %v", err)
 	}
 
 	t := time.NewTicker(stick3TickInterval)
@@ -253,7 +251,7 @@ func (s *NicolaudieStick3) scheduleLoop(ctx context.Context) {
 			return
 		case <-t.C:
 			if err := s.evaluateSchedule(ctx); err != nil {
-				s.logger.Warnf("nicolaudie-stick3 %s: schedule check failed: %v", s.conf.IP, err)
+				s.logger.Warnf("nicolaudie-stick3: schedule check failed: %v", err)
 			}
 		}
 	}

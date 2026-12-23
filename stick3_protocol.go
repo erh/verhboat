@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -23,6 +24,9 @@ const (
 	stickDeviceID           = "Stick_3A"
 	stickPacketSize         = 24
 	stickQuickTriggerOpcode = uint16(109)
+	stickAckOpcode          = uint16(37)
+
+	stickBroadcastAttempts = 3
 )
 
 // StickCommand is the command byte in a quick-trigger packet.
@@ -41,9 +45,13 @@ const (
 	StickBlackoutOn  StickCommand = 9
 )
 
+// ErrStickNoAck means no STICK answered a broadcast command.
+var ErrStickNoAck = errors.New("no STICK controller on the local network acknowledged the command")
+
 // Stick3Client is a STICK-DE3 UDP quick-trigger client.
 type Stick3Client struct {
-	address string
+	ip      string // empty means broadcast on every local network
+	port    int
 	timeout time.Duration
 	debug   bool
 }
@@ -60,10 +68,11 @@ type StickQuickTrigger struct {
 	Blue       byte
 }
 
-// NewStick3Client creates a STICK-DE3 UDP client.
+// NewStick3Client creates a STICK-DE3 UDP client. If ip is empty, commands are
+// broadcast on every local IPv4 network, so the controller's address does not
+// need to be known. Every STICK on those networks will act on them.
 func NewStick3Client(ip string, port int, timeout time.Duration, debug bool) (*Stick3Client, error) {
-	parsedIP := net.ParseIP(ip)
-	if parsedIP == nil {
+	if ip != "" && net.ParseIP(ip) == nil {
 		return nil, fmt.Errorf("invalid controller IP address %q", ip)
 	}
 
@@ -76,7 +85,8 @@ func NewStick3Client(ip string, port int, timeout time.Duration, debug bool) (*S
 	}
 
 	return &Stick3Client{
-		address: net.JoinHostPort(ip, strconv.Itoa(port)),
+		ip:      ip,
+		port:    port,
 		timeout: timeout,
 		debug:   debug,
 	}, nil
@@ -150,18 +160,43 @@ func BuildStickQuickTrigger(trigger StickQuickTrigger) []byte {
 }
 
 // Send transmits a single quick-trigger command over UDP.
+//
+// With a configured IP the packet is sent once and nothing confirms that it
+// arrived. When broadcasting, Send waits for the controller's acknowledgement,
+// resending if needed, and returns ErrStickNoAck if none arrives.
 func (c *Stick3Client) Send(trigger StickQuickTrigger) error {
 	packet := BuildStickQuickTrigger(trigger)
 
 	if c.debug {
-		fmt.Printf("destination: %s\n", c.address)
+		fmt.Printf("destination: %s port %d\n", c.destinationName(), c.port)
 		fmt.Printf("packet size: %d\n", len(packet))
 		fmt.Printf("packet: % X\n", packet)
 	}
 
-	conn, err := net.DialTimeout("udp", c.address, c.timeout)
+	if c.ip != "" {
+		return c.sendUnicast(packet)
+	}
+
+	addrs, err := localBroadcastAddrs()
 	if err != nil {
-		return fmt.Errorf("open UDP connection to %s: %w", c.address, err)
+		return err
+	}
+	// The STICK does not acknowledge "scene off", so there is nothing to wait for.
+	return c.sendBroadcast(nil, packet, addrs, trigger.Command != StickSceneOff)
+}
+
+func (c *Stick3Client) destinationName() string {
+	if c.ip == "" {
+		return "broadcast"
+	}
+	return c.ip
+}
+
+func (c *Stick3Client) sendUnicast(packet []byte) error {
+	address := net.JoinHostPort(c.ip, strconv.Itoa(c.port))
+	conn, err := net.DialTimeout("udp", address, c.timeout)
+	if err != nil {
+		return fmt.Errorf("open UDP connection to %s: %w", address, err)
 	}
 	defer conn.Close()
 
@@ -179,6 +214,132 @@ func (c *Stick3Client) Send(trigger StickQuickTrigger) error {
 	}
 
 	return nil
+}
+
+// sendBroadcast sends the packet to each address. The STICK broadcasts its
+// acknowledgement to the quick-trigger port, so we have to listen on that port.
+// A nil listenIP listens on every interface.
+func (c *Stick3Client) sendBroadcast(listenIP net.IP, packet []byte, addrs []net.IP, wantAck bool) error {
+	listenPort := 0
+	if wantAck {
+		listenPort = c.port
+	}
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: listenIP, Port: listenPort})
+	if err != nil {
+		return fmt.Errorf("listen on UDP port %d: %w", listenPort, err)
+	}
+	defer conn.Close()
+
+	if !wantAck {
+		return c.writeAll(conn, packet, addrs)
+	}
+
+	for range stickBroadcastAttempts {
+		if err := c.writeAll(conn, packet, addrs); err != nil {
+			return err
+		}
+		acked, err := c.waitForAck(conn, c.timeout/stickBroadcastAttempts)
+		if err != nil {
+			return err
+		}
+		if acked {
+			return nil
+		}
+	}
+	return ErrStickNoAck
+}
+
+// writeAll fails only if the packet could not be sent to any address, since
+// some interfaces may be unusable.
+func (c *Stick3Client) writeAll(conn *net.UDPConn, packet []byte, addrs []net.IP) error {
+	if err := conn.SetWriteDeadline(time.Now().Add(c.timeout)); err != nil {
+		return fmt.Errorf("set UDP write deadline: %w", err)
+	}
+	var errs []error
+	for _, ip := range addrs {
+		if _, err := conn.WriteToUDP(packet, &net.UDPAddr{IP: ip, Port: c.port}); err != nil {
+			errs = append(errs, fmt.Errorf("broadcast to %s: %w", ip, err))
+		}
+	}
+	if len(errs) == len(addrs) {
+		return errors.Join(errs...)
+	}
+	return nil
+}
+
+func (c *Stick3Client) waitForAck(conn *net.UDPConn, timeout time.Duration) (bool, error) {
+	if err := conn.SetReadDeadline(time.Now().Add(timeout)); err != nil {
+		return false, fmt.Errorf("set UDP read deadline: %w", err)
+	}
+	buf := make([]byte, 1500)
+	for {
+		n, from, err := conn.ReadFromUDP(buf)
+		if err != nil {
+			if errors.Is(err, os.ErrDeadlineExceeded) {
+				return false, nil
+			}
+			return false, fmt.Errorf("read STICK acknowledgement: %w", err)
+		}
+		if isStickAck(buf[:n]) {
+			if c.debug {
+				fmt.Printf("acknowledged by: %s\n", from.IP)
+			}
+			return true, nil
+		}
+	}
+}
+
+// isStickAck reports whether a packet is a STICK's acknowledgement, as opposed
+// to our own broadcast looped back or unrelated traffic.
+func isStickAck(packet []byte) bool {
+	return len(packet) >= 10 &&
+		string(packet[0:8]) == stickDeviceID &&
+		binary.LittleEndian.Uint16(packet[8:10]) == stickAckOpcode
+}
+
+// localBroadcastAddrs returns the broadcast address of each local IPv4 network.
+func localBroadcastAddrs() ([]net.IP, error) {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return nil, fmt.Errorf("list network interfaces: %w", err)
+	}
+
+	var out []net.IP
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagBroadcast == 0 {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, addr := range addrs {
+			if ipNet, ok := addr.(*net.IPNet); ok {
+				if b := broadcastAddr(ipNet); b != nil {
+					out = append(out, b)
+				}
+			}
+		}
+	}
+
+	if len(out) == 0 {
+		return nil, errors.New("no local network to broadcast on")
+	}
+	return out, nil
+}
+
+// broadcastAddr returns the network's IPv4 broadcast address, or nil if it has none.
+func broadcastAddr(n *net.IPNet) net.IP {
+	ip := n.IP.To4()
+	ones, bits := n.Mask.Size()
+	if ip == nil || bits != 32 || ones > 30 {
+		return nil
+	}
+	out := make(net.IP, net.IPv4len)
+	for i := range out {
+		out[i] = ip[i] | ^n.Mask[i]
+	}
+	return out
 }
 
 func (c *Stick3Client) SceneOn(page int, scene int) error {

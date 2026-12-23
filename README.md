@@ -131,7 +131,12 @@ Config:
 }
 ```
 
-- `ip` — IP address of the STICK-DE3 (required)
+- `ip` — IP address of the STICK-DE3 (optional). Leave it out to broadcast
+  commands on the local network, so the sign keeps working if its address
+  changes. The STICK-DE3 doesn't answer mDNS. Set `ip` if there is more than
+  one STICK on the network, or if it's on a different subnet. When
+  broadcasting, a command other than "off" fails if no STICK acknowledges it;
+  with `ip` set, nothing confirms that it arrived.
 - `port` — UDP quick-trigger port (optional, default `2430`)
 - `movement_sensor` — name of a movement sensor / GPS used for the current
   location; enables the sunset/sunrise schedule (optional)
